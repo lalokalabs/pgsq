@@ -179,6 +179,30 @@ class Command(BaseCommand):
             self.stdout.write("  No RUNNING tasks.")
             self.stdout.write("")
 
+        # --- Delayed tasks (READY/FAILED, retry_time passed, still waiting) ---
+        now = timezone.now()
+        delayed_qs = qs.filter(
+            status__in=["READY", "FAILED"],
+            retry_time__lte=now,
+        ).order_by("created_at")
+
+        delayed_count = delayed_qs.count()
+        if delayed_count:
+            oldest = delayed_qs.first()
+            oldest_age = self._age(oldest.created_at)
+            self.stdout.write(
+                self.style.WARNING(
+                    f"  ⚠ {delayed_count} task(s) waiting in queue"
+                    f" (oldest waiting {oldest_age})"
+                )
+            )
+            self.stdout.write("")
+            self._print_task_table(delayed_qs, title="Waiting tasks")
+            self.stdout.write("")
+        else:
+            self.stdout.write("  No delayed tasks in queue.")
+            self.stdout.write("")
+
         # --- Per-tenant breakdown ---
         self.stdout.write("Per-tenant breakdown")
         self.stdout.write("--------------------")
@@ -232,14 +256,17 @@ class Command(BaseCommand):
         self.stdout.write(f"  Takes context:     {row.takes_context}")
         self.stdout.write("")
 
-        self.stdout.write(f"  Created:           {row.created_at}")
-        self.stdout.write(f"  Enqueued:          {row.enqueued_at}")
+        self.stdout.write(f"  Created:           {row.created_at} ({self._age(row.created_at)})")
+        if row.enqueued_at:
+            self.stdout.write(f"  Enqueued:          {row.enqueued_at} ({self._age(row.enqueued_at)})")
         if row.started_at:
-            self.stdout.write(f"  Started:           {row.started_at}")
+            self.stdout.write(f"  Started:           {row.started_at} ({self._age(row.started_at)})")
         if row.finished_at:
-            self.stdout.write(f"  Finished:         {row.finished_at}")
+            self.stdout.write(f"  Finished:          {row.finished_at} ({self._age(row.finished_at)})")
         if row.last_attempted_at:
-            self.stdout.write(f"  Last attempted:    {row.last_attempted_at}")
+            self.stdout.write(
+                f"  Last attempted:    {row.last_attempted_at} ({self._age(row.last_attempted_at)})"
+            )
         if row.retry_time:
             now = timezone.now()
             eta = row.retry_time - now
@@ -430,19 +457,39 @@ class Command(BaseCommand):
         except PgsqTaskSlot.DoesNotExist:
             return 3  # DEFAULT_SLOTS
 
+    @staticmethod
+    def _age(ts):
+        """Human-readable elapsed time since *ts* (e.g. '3m 12s', '2h 5m')."""
+        if ts is None:
+            return "—"
+        delta = timezone.now() - ts
+        total_secs = int(delta.total_seconds())
+        if total_secs < 0:
+            return "in the future"
+        if total_secs < 60:
+            return f"{total_secs}s"
+        mins, secs = divmod(total_secs, 60)
+        if mins < 60:
+            return f"{mins}m {secs}s"
+        hours, mins = divmod(mins, 60)
+        if hours < 24:
+            return f"{hours}h {mins}m"
+        days, hours = divmod(hours, 24)
+        return f"{days}d {hours}h"
+
     def _print_task_table(self, qs, *, title):
         """Print a compact table of task rows from *qs*."""
         self.stdout.write(f"  {title}:")
         self.stdout.write(
-            f"  {'Task ID':<36} {'Status':<10} {'Started':<26} {'Tenant':<25}"
+            f"  {'Task ID':<36} {'Status':<10} {'Age':<12} {'Tenant':<25}"
         )
-        self.stdout.write(f"  {'-' * 100}")
+        self.stdout.write(f"  {'-' * 85}")
 
-        for row in qs.order_by("started_at")[:50]:
-            started = str(row.started_at or "")
+        for row in qs.order_by("started_at", "created_at")[:50]:
+            age = self._age(row.started_at or row.created_at)
             self.stdout.write(
                 f"  {row.task_id:<36} {row.status:<10} "
-                f"{started:<26} {row.tenant_id[:25]:<25}"
+                f"{age:<12} {row.tenant_id[:25]:<25}"
             )
 
         total = qs.count()
