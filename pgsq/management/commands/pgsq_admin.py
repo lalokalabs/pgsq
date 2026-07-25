@@ -1,0 +1,450 @@
+"""``manage.py pgsq_admin`` — inspect and maintain the pgsq task queue.
+
+Subcommands
+------------
+  pgsq_admin              Queue overview: counts by status, per-tenant
+                          breakdown, stale-RUNNING detection.
+  pgsq_admin inspect ID   Full details for a single task (status, timing,
+                          errors, retry info).
+  pgsq_admin reap         Reap RUNNING tasks older than --threshold minutes
+                          (default 10).  Use --dry-run to preview.
+  pgsq_admin reap --all   Emergency: reap ALL RUNNING tasks regardless of age.
+  pgsq_admin enqueue TASK Enqueue a task for testing.  TASK is either a
+                          built-in name (add, hello, fail) or a dotted
+                          path (myapp.tasks.my_func).  Args are JSON via
+                          --args/--kwargs.
+
+Common flags
+------------
+  --tenant EMAIL    Filter the overview / set tenant for enqueue.
+  --threshold MIN   Stale threshold in minutes (default: 10).
+  --dry-run         Preview only — don't modify any rows (reap only).
+"""
+
+import json
+from datetime import timedelta
+
+from django.core.management.base import BaseCommand, CommandError
+from django.db import connection
+from django.utils import timezone
+from django.utils.module_loading import import_string
+
+from pgsq.models import PgsqTask, PgsqTaskSlot
+
+DEFAULT_STALE_THRESHOLD_MIN = 10
+
+
+class Command(BaseCommand):
+    help = "Inspect and maintain the pgsq task queue."
+
+    # ------------------------------------------------------------------
+    #  Argument parsing
+    # ------------------------------------------------------------------
+
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "action",
+            nargs="?",
+            default="status",
+            choices=["status", "inspect", "reap", "enqueue"],
+            help="Action: status (default), inspect <task_id>, reap, enqueue <task>",
+        )
+        parser.add_argument(
+            "task_id",
+            nargs="?",
+            help="Task ID to inspect (for 'inspect') or task name/path (for 'enqueue')",
+        )
+        parser.add_argument(
+            "--tenant",
+            metavar="EMAIL",
+            help="Filter overview to a single tenant_id, or set tenant for enqueue",
+        )
+        parser.add_argument(
+            "--threshold",
+            type=int,
+            default=DEFAULT_STALE_THRESHOLD_MIN,
+            metavar="MIN",
+            help=f"Stale threshold in minutes (default: {DEFAULT_STALE_THRESHOLD_MIN})",
+        )
+        parser.add_argument(
+            "--all",
+            action="store_true",
+            dest="reap_all",
+            help="Reap ALL running tasks regardless of age (emergency cleanup).",
+        )
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Preview only — don't modify any rows.",
+        )
+        parser.add_argument(
+            "--args",
+            default="[]",
+            dest="enqueue_args",
+            metavar="JSON",
+            help="Positional args for enqueue, as a JSON array (default: [])",
+        )
+        parser.add_argument(
+            "--kwargs",
+            default="{}",
+            dest="enqueue_kwargs",
+            metavar="JSON",
+            help="Keyword args for enqueue, as a JSON object (default: {})",
+        )
+
+    # ------------------------------------------------------------------
+    #  Dispatch
+    # ------------------------------------------------------------------
+
+    def handle(self, *args, **options):
+        action = options["action"]
+
+        if action == "inspect":
+            if not options["task_id"]:
+                raise CommandError("inspect requires a task_id argument")
+            self._inspect(options["task_id"])
+        elif action == "reap":
+            self._reap(
+                threshold_min=options["threshold"],
+                reap_all=options["reap_all"],
+                dry_run=options["dry_run"],
+            )
+        elif action == "enqueue":
+            if not options["task_id"]:
+                raise CommandError("enqueue requires a task name or dotted path")
+            self._enqueue(
+                task_spec=options["task_id"],
+                tenant=options["tenant"],
+                args_json=options["enqueue_args"],
+                kwargs_json=options["enqueue_kwargs"],
+            )
+        else:
+            self._status(
+                tenant=options["tenant"],
+                threshold_min=options["threshold"],
+            )
+
+    # ------------------------------------------------------------------
+    #  status — queue overview
+    # ------------------------------------------------------------------
+
+    def _status(self, *, tenant, threshold_min):
+        threshold = timedelta(minutes=threshold_min)
+        now = timezone.now()
+
+        qs = PgsqTask.objects.all()
+        if tenant:
+            qs = qs.filter(tenant_id=tenant)
+
+        # --- Summary by status ---
+        self.stdout.write("")
+        self.stdout.write("pgsq Queue Overview")
+        self.stdout.write("====================")
+        self.stdout.write("")
+
+        status_counts = {}
+        for status, label in PgsqTask._meta.get_field("status").choices:
+            count = qs.filter(status=status).count()
+            status_counts[status] = count
+            self.stdout.write(f"  {label:<12} {count}")
+
+        total = sum(status_counts.values())
+        self.stdout.write(f"  {'Total':<12} {total}")
+        self.stdout.write("")
+
+        # --- Stale RUNNING detection ---
+        running_qs = qs.filter(status="RUNNING")
+        stale_qs = running_qs.filter(
+            started_at__lt=now - threshold
+        )
+
+        stale_count = stale_qs.count()
+        if stale_count:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"  ⚠ {stale_count} stale RUNNING task(s) "
+                    f"(older than {threshold_min} min) — run "
+                    f"'pgsq_admin reap' to clear them"
+                )
+            )
+            self.stdout.write("")
+            self._print_task_table(stale_qs, title="Stale RUNNING tasks")
+            self.stdout.write("")
+        elif running_qs.exists():
+            self.stdout.write(
+                f"  {running_qs.count()} RUNNING task(s), all within {threshold_min} min — OK"
+            )
+            self.stdout.write("")
+        else:
+            self.stdout.write("  No RUNNING tasks.")
+            self.stdout.write("")
+
+        # --- Per-tenant breakdown ---
+        self.stdout.write("Per-tenant breakdown")
+        self.stdout.write("--------------------")
+        self.stdout.write("")
+
+        tenant_qs = qs.values("tenant_id").annotate(
+            ready=self._count_for("READY"),
+            running=self._count_for("RUNNING"),
+            failed=self._count_for("FAILED"),
+            successful=self._count_for("SUCCESSFUL"),
+        ).order_by("-running", "-ready")
+
+        header = (
+            f"  {'Tenant':<35} {'READY':>6} {'RUNNING':>8} "
+            f"{'FAILED':>7} {'DONE':>6} {'Slots':>5}"
+        )
+        self.stdout.write(header)
+        self.stdout.write(f"  {'-' * (35 + 6 + 8 + 7 + 6 + 5 + 5)}")
+
+        for row in tenant_qs:
+            slot = self._get_slot(row["tenant_id"])
+            self.stdout.write(
+                f"  {row['tenant_id'][:35]:<35} {row['ready']:>6} "
+                f"{row['running']:>8} {row['failed']:>7} "
+                f"{row['successful']:>6} {slot:>5}"
+            )
+        self.stdout.write("")
+
+    # ------------------------------------------------------------------
+    #  inspect — single task details
+    # ------------------------------------------------------------------
+
+    def _inspect(self, task_id):
+        try:
+            row = PgsqTask.objects.get(task_id=task_id)
+        except PgsqTask.DoesNotExist:
+            raise CommandError(f"Task {task_id!r} does not exist")
+
+        self.stdout.write("")
+        self.stdout.write(f"Task {row.task_id}")
+        self.stdout.write(f"{'-' * (5 + len(row.task_id))}")
+        self.stdout.write("")
+
+        self.stdout.write(f"  Status:            {row.status}")
+        self.stdout.write(f"  Function:          {row.func_path}")
+        self.stdout.write(f"  Name:              {row.name or '(none)'}")
+        self.stdout.write(f"  Tenant:            {row.tenant_id}")
+        self.stdout.write(f"  Priority:          {row.priority}")
+        self.stdout.write(f"  Queue:             {row.queue_name}")
+        self.stdout.write(f"  Backend:           {row.backend_alias}")
+        self.stdout.write(f"  Takes context:     {row.takes_context}")
+        self.stdout.write("")
+
+        self.stdout.write(f"  Created:           {row.created_at}")
+        self.stdout.write(f"  Enqueued:          {row.enqueued_at}")
+        if row.started_at:
+            self.stdout.write(f"  Started:           {row.started_at}")
+        if row.finished_at:
+            self.stdout.write(f"  Finished:         {row.finished_at}")
+        if row.last_attempted_at:
+            self.stdout.write(f"  Last attempted:    {row.last_attempted_at}")
+        if row.retry_time:
+            now = timezone.now()
+            eta = row.retry_time - now
+            if eta.total_seconds() > 0:
+                self.stdout.write(
+                    f"  Retry after:       {row.retry_time} "
+                    f"(in {eta.total_seconds():.0f}s)"
+                )
+            else:
+                self.stdout.write(
+                    f"  Retry after:       {row.retry_time} (overdue)"
+                )
+        self.stdout.write("")
+
+        if row.args:
+            self.stdout.write(f"  Args:              {row.args}")
+        if row.kwargs:
+            self.stdout.write(f"  Kwargs:            {row.kwargs}")
+        if row.return_value is not None:
+            self.stdout.write(f"  Return value:      {row.return_value}")
+        self.stdout.write("")
+
+        if row.errors:
+            self.stdout.write("  Errors:")
+            for i, err in enumerate(row.errors, 1):
+                exc_path = err.get("exception_class_path", "?")
+                self.stdout.write(f"    [{i}] {exc_path}")
+                traceback = err.get("traceback", "")
+                if traceback:
+                    for line in traceback.strip().splitlines():
+                        self.stdout.write(f"        {line}")
+        else:
+            self.stdout.write("  Errors:            (none)")
+
+        self.stdout.write("")
+
+    # ------------------------------------------------------------------
+    #  reap — clear stale RUNNING tasks
+    # ------------------------------------------------------------------
+
+    def _reap(self, *, threshold_min, reap_all, dry_run):
+        threshold = timedelta(minutes=threshold_min)
+        now = timezone.now()
+
+        qs = PgsqTask.objects.filter(status="RUNNING")
+        if reap_all:
+            label = "ALL RUNNING tasks (regardless of age)"
+        else:
+            qs = qs.filter(started_at__lt=now - threshold)
+            label = f"stale RUNNING tasks (older than {threshold_min} min)"
+
+        count = qs.count()
+
+        if count == 0:
+            self.stdout.write(
+                f"No {label} to reap."
+            )
+            return
+
+        if dry_run:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"DRY RUN — would reap {count} {label}:"
+                )
+            )
+            self._print_task_table(qs, title="Tasks that would be reaped")
+            return
+
+        # Show what we're about to reap
+        self.stdout.write(
+            self.style.WARNING(
+                f"Reaping {count} {label} …"
+            )
+        )
+        self._print_task_table(qs, title="Reaping")
+
+        # Bulk update: mark FAILED with near-future retry_time
+        stale_error = [{
+            "exception_class_path": "pgsq.admin.Reaped",
+            "traceback": (
+                "Task reaped by pgsq_admin reap"
+                + (" (--all)" if reap_all else "")
+                + " — was RUNNING beyond stale threshold, "
+                "worker thread likely crashed or lost its DB connection."
+            ),
+        }]
+
+        updated = qs.update(
+            status="FAILED",
+            finished_at=now,
+            last_attempted_at=now,
+            retry_time=now + timedelta(seconds=5),
+            errors=stale_error,
+        )
+        self.stdout.write(
+            self.style.SUCCESS(f"  Reaped {updated} task(s).")
+        )
+        self.stdout.write(
+            "  They will be retried automatically (retry_time = now + 5s)."
+        )
+
+    # ------------------------------------------------------------------
+    #  enqueue — enqueue a task for testing
+    # ------------------------------------------------------------------
+
+    # Built-in test tasks: short name → dotted path
+    BUILTIN_TASKS = {
+        "add": "pgsq.test_tasks.add",
+        "hello": "pgsq.sample_tasks.hello",
+        "fail": "pgsq.test_tasks.fail_always",
+    }
+
+    def _enqueue(self, *, task_spec, tenant, args_json, kwargs_json):
+        # Resolve the task callable
+        dotted = self.BUILTIN_TASKS.get(task_spec, task_spec)
+        try:
+            func = import_string(dotted)
+        except ImportError as e:
+            raise CommandError(f"Cannot import {dotted!r}: {e}")
+
+        # func should be a Task instance (decorated by @task())
+        from django_tasks.base import Task as TaskClass
+
+        if not isinstance(func, TaskClass):
+            raise CommandError(
+                f"{dotted!r} is not a @task()-decorated function "
+                f"(got {type(func).__name__})"
+            )
+
+        # Parse args/kwargs as JSON
+        try:
+            args = json.loads(args_json)
+            if not isinstance(args, list):
+                raise ValueError("must be a JSON array")
+        except (json.JSONDecodeError, ValueError) as e:
+            raise CommandError(f"Invalid --args JSON: {e}")
+
+        try:
+            kwargs = json.loads(kwargs_json)
+            if not isinstance(kwargs, dict):
+                raise ValueError("must be a JSON object")
+        except (json.JSONDecodeError, ValueError) as e:
+            raise CommandError(f"Invalid --kwargs JSON: {e}")
+
+        # Enqueue
+        if tenant:
+            result = func.using(tenant_id=tenant).enqueue(*args, **kwargs)
+        else:
+            result = func.enqueue(*args, **kwargs)
+
+        self.stdout.write(
+            self.style.SUCCESS(f"Enqueued task {dotted}")
+        )
+        self.stdout.write(f"  Task ID:  {result.id}")
+        self.stdout.write(f"  Status:   {result.status}")
+        self.stdout.write(f"  Args:     {args}")
+        if kwargs:
+            self.stdout.write(f"  Kwargs:   {kwargs}")
+        if tenant:
+            self.stdout.write(f"  Tenant:   {tenant}")
+        self.stdout.write(
+            f"\n  Inspect with:  manage.py pgsq_admin inspect {result.id}"
+        )
+
+    # ------------------------------------------------------------------
+    #  Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _count_for(status):
+        """Return a Sum(Case/When) expression counting rows matching *status*."""
+        from django.db.models import Case, IntegerField, Sum, When
+
+        return Sum(
+            Case(
+                When(status=status, then=1),
+                default=0,
+                output_field=IntegerField(),
+            )
+        )
+
+    @staticmethod
+    def _get_slot(tenant_id):
+        """Return the slot limit for *tenant_id* (default 3 if no row)."""
+        try:
+            slot = PgsqTaskSlot.objects.get(tenant_id=tenant_id)
+            return slot.slots
+        except PgsqTaskSlot.DoesNotExist:
+            return 3  # DEFAULT_SLOTS
+
+    def _print_task_table(self, qs, *, title):
+        """Print a compact table of task rows from *qs*."""
+        self.stdout.write(f"  {title}:")
+        self.stdout.write(
+            f"  {'Task ID':<36} {'Status':<10} {'Started':<26} {'Tenant':<25}"
+        )
+        self.stdout.write(f"  {'-' * 100}")
+
+        for row in qs.order_by("started_at")[:50]:
+            started = str(row.started_at or "")
+            self.stdout.write(
+                f"  {row.task_id:<36} {row.status:<10} "
+                f"{started:<26} {row.tenant_id[:25]:<25}"
+            )
+
+        total = qs.count()
+        if total > 50:
+            self.stdout.write(f"  ... and {total - 50} more")
