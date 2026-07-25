@@ -256,28 +256,46 @@ class Command(BaseCommand):
         self.stdout.write(f"  Takes context:     {row.takes_context}")
         self.stdout.write("")
 
-        self.stdout.write(f"  Created:           {row.created_at} ({self._age(row.created_at)})")
+        self.stdout.write(f"  Created:           {row.created_at}")
         if row.enqueued_at:
-            self.stdout.write(f"  Enqueued:          {row.enqueued_at} ({self._age(row.enqueued_at)})")
+            self.stdout.write(
+                f"  Enqueued:          {row.enqueued_at}"
+                f" (waited {self._delta(row.created_at, row.enqueued_at)})"
+            )
         if row.started_at:
-            self.stdout.write(f"  Started:           {row.started_at} ({self._age(row.started_at)})")
+            if row.finished_at:
+                self.stdout.write(
+                    f"  Started:           {row.started_at}"
+                    f" (queued {self._delta(row.enqueued_at or row.created_at, row.started_at)})"
+                )
+            else:
+                self.stdout.write(
+                    f"  Started:           {row.started_at}"
+                    f" (queued {self._delta(row.enqueued_at or row.created_at, row.started_at)},"
+                    f" still running {self._age(row.started_at)})"
+                )
         if row.finished_at:
-            self.stdout.write(f"  Finished:          {row.finished_at} ({self._age(row.finished_at)})")
+            self.stdout.write(
+                f"  Finished:          {row.finished_at}"
+                f" (ran {self._delta(row.started_at, row.finished_at)})"
+            )
         if row.last_attempted_at:
             self.stdout.write(
-                f"  Last attempted:    {row.last_attempted_at} ({self._age(row.last_attempted_at)})"
+                f"  Last attempted:    {row.last_attempted_at}"
+                f" ({self._delta(row.finished_at or row.last_attempted_at, None)})"
             )
         if row.retry_time:
             now = timezone.now()
             eta = row.retry_time - now
             if eta.total_seconds() > 0:
                 self.stdout.write(
-                    f"  Retry after:       {row.retry_time} "
-                    f"(in {eta.total_seconds():.0f}s)"
+                    f"  Retry after:       {row.retry_time}"
+                    f" (in {self._fmt_duration(int(eta.total_seconds()))})"
                 )
             else:
                 self.stdout.write(
-                    f"  Retry after:       {row.retry_time} (overdue)"
+                    f"  Retry after:       {row.retry_time}"
+                    f" (overdue by {self._fmt_duration(int(-eta.total_seconds()))})"
                 )
         self.stdout.write("")
 
@@ -458,14 +476,10 @@ class Command(BaseCommand):
             return 3  # DEFAULT_SLOTS
 
     @staticmethod
-    def _age(ts):
-        """Human-readable elapsed time since *ts* (e.g. '3m 12s', '2h 5m')."""
-        if ts is None:
-            return "—"
-        delta = timezone.now() - ts
-        total_secs = int(delta.total_seconds())
+    def _fmt_duration(total_secs):
+        """Format seconds as a compact human-readable duration."""
         if total_secs < 0:
-            return "in the future"
+            return f"-\u2212{-total_secs}s"
         if total_secs < 60:
             return f"{total_secs}s"
         mins, secs = divmod(total_secs, 60)
@@ -476,6 +490,23 @@ class Command(BaseCommand):
             return f"{hours}h {mins}m"
         days, hours = divmod(hours, 24)
         return f"{days}d {hours}h"
+
+    @classmethod
+    def _age(cls, ts):
+        """Human-readable elapsed time since *ts* (e.g. '3m 12s', '2h 5m')."""
+        if ts is None:
+            return "\u2014"
+        return cls._fmt_duration(int((timezone.now() - ts).total_seconds()))
+
+    @classmethod
+    def _delta(cls, start, end):
+        """Human-readable duration between two timestamps, or age from now."""
+        if start is None:
+            return "\u2014"
+        if end is not None:
+            return cls._fmt_duration(int((end - start).total_seconds()))
+        # No end yet — show how long ago the start was
+        return f"{cls._age(start)} ago"
 
     def _print_task_table(self, qs, *, title):
         """Print a compact table of task rows from *qs*."""
