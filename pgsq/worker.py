@@ -8,6 +8,7 @@ slot limits (``PgsqTaskSlot``).  Tasks are executed in a multi-process pool
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import os
 import signal
@@ -30,6 +31,7 @@ logger = logging.getLogger("pgsq.worker")
 DEFAULT_SLOTS = 3
 POLL_INTERVAL = 1.0  # seconds between polls when queue is empty
 TASK_TIMEOUT = 20  # seconds before a task is considered hung
+STALE_RUNNING_THRESHOLD = timedelta(minutes=10)  # RUNNING longer than this → reaped
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +93,43 @@ def _claim_task() -> str | None:
         if row is None:
             return None
         return row[0]
+
+
+def _reap_stale_running() -> int:
+    """Reclaim zombie RUNNING tasks older than ``STALE_RUNNING_THRESHOLD``.
+
+    A worker thread that crashes or loses its DB connection mid-task
+    leaves the ``pgsq_task`` row in ``RUNNING`` forever.  The fair-queuing
+    picker counts RUNNING rows against the tenant's slot limit, so after a
+    few zombies the tenant is permanently starved — new tasks never get
+    claimed.
+
+    This marks stale RUNNING rows as ``FAILED`` with a near-future
+    ``retry_time`` so the picker re-claims them on a subsequent poll.
+    Returns the number of rows reaped.
+    """
+    sql = """
+    UPDATE pgsq_task
+    SET status = 'FAILED',
+        finished_at = NOW(),
+        last_attempted_at = NOW(),
+        retry_time = NOW() + INTERVAL '5 seconds',
+        errors = errors || %s
+    WHERE status = 'RUNNING'
+      AND started_at < NOW() - %s
+    """
+    stale_error = json.dumps([{
+        "exception_class_path": "pgsq.worker.StaleRunningReaped",
+        "traceback": (
+            "Task was RUNNING longer than the stale threshold; "
+            "reaped by the poll-loop reaper (worker thread likely "
+            "crashed or lost its DB connection)."
+        ),
+    }])
+
+    with connection.cursor() as cursor:
+        cursor.execute(sql, [stale_error, STALE_RUNNING_THRESHOLD])
+        return cursor.rowcount
 
 
 # ---------------------------------------------------------------------------
@@ -242,10 +281,19 @@ def _execute_task_row(row) -> str | None:
 
 
 def _update_row(row, **kwargs):
-    """Update a single PgsqTask row."""
+    """Update a single PgsqTask row.
+
+    If the thread's DB connection has gone stale (the most common cause of
+    zombie RUNNING tasks), the first attempt raises ``InterfaceError``.
+    Closing the connection forces Django to open a fresh one on retry.
+    """
     from pgsq.models import PgsqTask
 
-    PgsqTask.objects.filter(task_id=row.task_id).update(**kwargs)
+    try:
+        PgsqTask.objects.filter(task_id=row.task_id).update(**kwargs)
+    except (DatabaseError, OperationalError):
+        connection.close()
+        PgsqTask.objects.filter(task_id=row.task_id).update(**kwargs)
 
 
 def _record_failure(row, exc):
@@ -272,11 +320,34 @@ def _record_failure(row, exc):
 # ---------------------------------------------------------------------------
 
 def _worker_run(task_id: str) -> Any:
-    """Execute a task in a worker thread."""
+    """Execute a task in a worker thread.
+
+    Django's DB connections are thread-local.  The main poll loop closes
+    its own connection every cycle, but worker-thread connections persist
+    between tasks and can go stale (server-side timeout, network blip).
+    A stale connection raises ``InterfaceError: connection already closed``
+    on the next query — and if that happens inside ``_execute_task_row``'s
+    failure handler, the status update never lands, leaving the task
+    stranded in ``RUNNING`` forever (a zombie that holds the tenant's
+    fair-queue slot).
+
+    Closing the connection at the start forces a fresh one for each task;
+    closing at the end prevents idle connections from accumulating.
+    """
     from pgsq.models import PgsqTask  # noqa: F811
 
-    row = PgsqTask.objects.get(task_id=task_id)
-    return _execute_task_row(row)
+    try:
+        connection.close()
+    except Exception:
+        pass
+    try:
+        row = PgsqTask.objects.get(task_id=task_id)
+        return _execute_task_row(row)
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +396,13 @@ def _poll_loop(executor: ThreadPoolExecutor, worker_id: str):
     """Continuously poll for tasks and submit them to the thread pool."""
     while True:
         try:
+            # Reap zombie RUNNING tasks before claiming new work, so
+            # crashed/hung worker threads don't permanently hold a
+            # tenant's fair-queue slots.
+            reaped = _reap_stale_running()
+            if reaped:
+                logger.warning("Reaped %d stale RUNNING task(s)", reaped)
+
             task_id = _claim_task()
         except (DatabaseError, OperationalError) as exc:
             logger.warning("DB error in poll loop: %s — retrying in 3s", exc)

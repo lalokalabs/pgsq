@@ -117,6 +117,37 @@ The worker logs lifecycle events for each task:
 03:03:58 [INFO] Task abc123... (myapp.tasks.send_welcome_email) failed — retrying in 5s (ETA 03:04:06)
 ```
 
+### Inspect the queue
+
+```bash
+# Overview: counts by status, stale-RUNNING detection, per-tenant breakdown
+./manage.py pgsq_admin
+
+# Filter to a single tenant
+./manage.py pgsq_admin --tenant user@example.com
+
+# Full details for a single task (status, timing, errors, retry info)
+./manage.py pgsq_admin inspect <task_id>
+
+# Reap zombie RUNNING tasks older than 10 minutes (default threshold)
+./manage.py pgsq_admin reap              # reap stale tasks
+./manage.py pgsq_admin reap --dry-run    # preview only
+./manage.py pgsq_admin reap --all        # emergency: reap ALL RUNNING
+
+# Enqueue a test task (built-in: add, hello, fail — or any dotted path)
+./manage.py pgsq_admin enqueue add --args '[2, 3]'
+./manage.py pgsq_admin enqueue hello --args '["world"]' --tenant user@example.com
+./manage.py pgsq_admin enqueue fail      # enqueue a task that always fails
+
+# Custom stale threshold
+./manage.py pgsq_admin --threshold 30
+```
+
+The worker automatically reaps stale RUNNING tasks (default: 10 minutes) at
+the top of each poll cycle, so crashed/hung worker threads don't permanently
+hold a tenant's fair-queue slots. Use the `reap` subcommand for manual
+cleanup or emergency cleanup (`--all`).
+
 ## Models
 
 ### `PgsqTask`
