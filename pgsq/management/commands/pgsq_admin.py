@@ -19,6 +19,15 @@ Common flags
   --tenant EMAIL    Filter the overview / set tenant for enqueue.
   --threshold MIN   Stale threshold in minutes (default: 10).
   --dry-run         Preview only — don't modify any rows (reap only).
+
+Monitor mode
+------------
+  pgsq_admin monitor        Check queue health; exit 1 if problems found.
+  pgsq_admin monitor --email-alert kamal@kafkai.com
+                             Also send an email alert when problems found.
+  pgsq_admin monitor --quiet  Only output when problems found (for cron).
+  pgsq_admin monitor --stale-min 10  Stale-RUNNING threshold (default: 10).
+  pgsq_admin monitor --pending-min 5  Pending-waiting threshold (default: 5).
 """
 
 import json
@@ -46,8 +55,8 @@ class Command(BaseCommand):
             "action",
             nargs="?",
             default="status",
-            choices=["status", "inspect", "reap", "enqueue"],
-            help="Action: status (default), inspect <task_id>, reap, enqueue <task>",
+            choices=["status", "inspect", "reap", "enqueue", "monitor"],
+            help="Action: status (default), inspect <task_id>, reap, enqueue <task>, monitor",
         )
         parser.add_argument(
             "task_id",
@@ -76,6 +85,33 @@ class Command(BaseCommand):
             "--dry-run",
             action="store_true",
             help="Preview only — don't modify any rows.",
+        )
+        parser.add_argument(
+            "--email-alert",
+            metavar="EMAIL",
+            dest="email_alert",
+            help="Send an email alert to this address when problems found (monitor only).",
+        )
+        parser.add_argument(
+            "--quiet",
+            action="store_true",
+            help="Suppress output when no problems found (monitor only).",
+        )
+        parser.add_argument(
+            "--stale-min",
+            type=int,
+            default=DEFAULT_STALE_THRESHOLD_MIN,
+            metavar="MIN",
+            dest="stale_min",
+            help=f"Stale-RUNNING threshold in minutes (monitor only, default: {DEFAULT_STALE_THRESHOLD_MIN}).",
+        )
+        parser.add_argument(
+            "--pending-min",
+            type=int,
+            default=5,
+            metavar="MIN",
+            dest="pending_min",
+            help="Pending-waiting threshold in minutes (monitor only, default: 5).",
         )
         parser.add_argument(
             "--args",
@@ -117,6 +153,13 @@ class Command(BaseCommand):
                 tenant=options["tenant"],
                 args_json=options["enqueue_args"],
                 kwargs_json=options["enqueue_kwargs"],
+            )
+        elif action == "monitor":
+            self._monitor(
+                stale_min=options["stale_min"],
+                pending_min=options["pending_min"],
+                email_alert=options["email_alert"],
+                quiet=options["quiet"],
             )
         else:
             self._status(
@@ -448,6 +491,113 @@ class Command(BaseCommand):
         self.stdout.write(
             f"\n  Inspect with:  manage.py pgsq_admin inspect {result.id}"
         )
+
+    # ------------------------------------------------------------------
+    #  monitor — queue health check (for cron / alerting)
+    # ------------------------------------------------------------------
+
+    def _monitor(self, *, stale_min, pending_min, email_alert, quiet):
+        """Check queue health. Exit 1 if problems found.
+
+        Two conditions trigger an alert:
+          1. Stale RUNNING tasks (older than --stale-min minutes) —
+             worker threads that crashed or lost their DB connection,
+             holding tenant fair-queue slots hostage.
+          2. Pending tasks waiting longer than --pending-min minutes —
+             READY/FAILED with retry_time passed but not claimed, which
+             means the worker is down or can't keep up.
+        """
+        now = timezone.now()
+        stale_threshold = timedelta(minutes=stale_min)
+        pending_threshold = timedelta(minutes=pending_min)
+        problems = []
+
+        # --- Stale RUNNING ---
+        stale_qs = PgsqTask.objects.filter(
+            status="RUNNING",
+            started_at__lt=now - stale_threshold,
+        )
+        stale_count = stale_qs.count()
+        if stale_count:
+            problems.append(
+                f"STALE RUNNING: {stale_count} task(s) have been RUNNING "
+                f"longer than {stale_min} minutes — worker threads likely "
+                f"crashed or lost DB connection. Run 'pgsq_admin reap' to clear."
+            )
+            stale_rows = list(stale_qs.order_by("started_at")[:20])
+            for r in stale_rows:
+                problems.append(
+                    f"  {r.task_id}  tenant={r.tenant_id}  "
+                    f"started={r.started_at}  age={self._age(r.started_at)}"
+                )
+
+        # --- Pending tasks waiting too long ---
+        pending_qs = PgsqTask.objects.filter(
+            status__in=["READY", "FAILED"],
+            retry_time__lte=now,
+            created_at__lt=now - pending_threshold,
+        ).order_by("created_at")
+        pending_count = pending_qs.count()
+        if pending_count:
+            oldest = pending_qs.first()
+            problems.append(
+                f"PENDING BACKLOG: {pending_count} task(s) waiting in queue "
+                f"longer than {pending_min} minutes (oldest waiting "
+                f"{self._age(oldest.created_at)}) — worker may be down or "
+                f"overloaded."
+            )
+            for r in pending_qs[:20]:
+                problems.append(
+                    f"  {r.task_id}  tenant={r.tenant_id}  "
+                    f"status={r.status}  age={self._age(r.created_at)}"
+                )
+
+        # --- Output ---
+        if not problems:
+            if not quiet:
+                self.stdout.write(
+                    self.style.SUCCESS(
+                        f"pgsq queue OK — 0 stale RUNNING, 0 pending backlog "
+                        f"(thresholds: {stale_min}m stale, {pending_min}m pending)"
+                    )
+                )
+            return
+
+        report = "\n".join(problems)
+        self.stdout.write(
+            self.style.ERROR(f"pgsq queue ALERT\n{'=' * 40}\n{report}")
+        )
+
+        # --- Email alert ---
+        if email_alert:
+            try:
+                from django.conf import settings
+                from akita.deliveries.email import send_email_via_django
+
+                subject = f"[pgsq ALERT] {stale_count} stale, {pending_count} pending"
+                body = (
+                    f"pgsq queue health check found problems:\n\n"
+                    f"{report}\n\n"
+                    f"Run on the server:\n"
+                    f"  python manage.py pgsq_admin        # full overview\n"
+                    f"  python manage.py pgsq_admin reap    # clear stale RUNNING\n"
+                )
+                send_email_via_django(
+                    subject,
+                    body,
+                    settings.AXT_SUPPORT_EMAIL,
+                    [email_alert],
+                )
+                self.stdout.write(
+                    self.style.SUCCESS(f"Alert email sent to {email_alert}")
+                )
+            except Exception as exc:
+                self.stdout.write(
+                    self.style.ERROR(f"Failed to send email alert: {exc}")
+                )
+
+        # Exit non-zero so cron / monitoring knows there's a problem
+        raise SystemExit(1)
 
     # ------------------------------------------------------------------
     #  Helpers
